@@ -96,11 +96,19 @@ fn keyword(email: &Value, name: &str) -> bool {
 /// message is in it; otherwise the first of its `mailboxIds`.
 pub fn parse_summary(email: &Value, preferred_mailbox: Option<&str>) -> Option<StoredMessage> {
 	let id = email["id"].as_str()?.to_string();
-	let mailbox_ids: Vec<&str> =
-		email["mailboxIds"].as_object().map(|map| map.keys().map(String::as_str).collect()).unwrap_or_default();
+	let mut mailbox_ids: Vec<String> = email["mailboxIds"]
+		.as_object()
+		.map(|map| map.iter().filter(|(_, v)| v.as_bool() != Some(false)).map(|(k, _)| k.clone()).collect())
+		.unwrap_or_default();
+	mailbox_ids.sort();
+	if mailbox_ids.is_empty() {
+		if let Some(preferred) = preferred_mailbox {
+			mailbox_ids.push(preferred.to_string());
+		}
+	}
 	let mailbox_id = match preferred_mailbox {
-		Some(preferred) if mailbox_ids.contains(&preferred) || mailbox_ids.is_empty() => preferred.to_string(),
-		_ => mailbox_ids.first()?.to_string(),
+		Some(preferred) if mailbox_ids.iter().any(|id| id == preferred) => preferred.to_string(),
+		_ => mailbox_ids.first()?.clone(),
 	};
 	let from = parse_addresses(&email["from"]);
 	let sender = from.first();
@@ -118,6 +126,7 @@ pub fn parse_summary(email: &Value, preferred_mailbox: Option<&str>) -> Option<S
 		to_display,
 		thread_id: email["threadId"].as_str().unwrap_or(&id).to_string(),
 		mailbox_id,
+		mailbox_ids,
 		from_name: sender.and_then(|a| a.name.clone()).unwrap_or_default(),
 		from_email: sender.map(|a| a.email.clone()).unwrap_or_default(),
 		subject: email["subject"].as_str().unwrap_or_default().to_string(),
@@ -526,5 +535,18 @@ mod tests {
 		assert_eq!(row.received_at, 1767323045);
 		let moved = parse_summary(&email, Some("a~trash")).unwrap();
 		assert_eq!(moved.mailbox_id, "a~inbox");
+		assert_eq!(moved.mailbox_ids, vec!["a~inbox"]);
+	}
+
+	#[test]
+	fn summary_keeps_all_mailbox_ids() {
+		let email = json!({
+			"id": "m2", "threadId": "t2", "mailboxIds": { "a~archive": true, "a~f~fld_work": true, "a~f~ignored": false },
+			"keywords": {}, "from": [{ "email": "ann@x.com" }],
+			"subject": "Work", "preview": "", "receivedAt": "2026-01-02T03:04:05Z", "hasAttachment": false, "size": 10
+		});
+		let row = parse_summary(&email, Some("a~f~fld_work")).unwrap();
+		assert_eq!(row.mailbox_id, "a~f~fld_work");
+		assert_eq!(row.mailbox_ids, vec!["a~archive", "a~f~fld_work"]);
 	}
 }

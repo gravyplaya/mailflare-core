@@ -311,6 +311,7 @@ mod tests {
 				id: "m1".into(),
 				thread_id: "t1".into(),
 				mailbox_id: "mbx~inbox".into(),
+				mailbox_ids: vec!["mbx~inbox".into()],
 				from_name: "Ann".into(),
 				from_email: "ann@x.com".into(),
 				to_display: String::new(),

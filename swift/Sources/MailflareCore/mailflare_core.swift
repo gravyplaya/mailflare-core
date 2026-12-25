@@ -3085,6 +3085,10 @@ public struct MessageSummary {
     public var id: String
     public var threadId: String
     public var mailboxId: String
+    /**
+     * Every mailbox (system folder and custom folders/labels) the message belongs to.
+     */
+    public var mailboxIds: [String]
     public var fromName: String
     public var fromEmail: String
     /**
@@ -3103,7 +3107,10 @@ public struct MessageSummary {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, threadId: String, mailboxId: String, fromName: String, fromEmail: String, 
+    public init(id: String, threadId: String, mailboxId: String, 
+        /**
+         * Every mailbox (system folder and custom folders/labels) the message belongs to.
+         */mailboxIds: [String], fromName: String, fromEmail: String, 
         /**
          * Recipients for display ("Maya Chen, bob"), shown in Sent and Drafts.
          */toDisplay: String, subject: String, preview: String, 
@@ -3113,6 +3120,7 @@ public struct MessageSummary {
         self.id = id
         self.threadId = threadId
         self.mailboxId = mailboxId
+        self.mailboxIds = mailboxIds
         self.fromName = fromName
         self.fromEmail = fromEmail
         self.toDisplay = toDisplay
@@ -3139,6 +3147,9 @@ extension MessageSummary: Equatable, Hashable {
             return false
         }
         if lhs.mailboxId != rhs.mailboxId {
+            return false
+        }
+        if lhs.mailboxIds != rhs.mailboxIds {
             return false
         }
         if lhs.fromName != rhs.fromName {
@@ -3175,6 +3186,7 @@ extension MessageSummary: Equatable, Hashable {
         hasher.combine(id)
         hasher.combine(threadId)
         hasher.combine(mailboxId)
+        hasher.combine(mailboxIds)
         hasher.combine(fromName)
         hasher.combine(fromEmail)
         hasher.combine(toDisplay)
@@ -3199,6 +3211,7 @@ public struct FfiConverterTypeMessageSummary: FfiConverterRustBuffer {
                 id: FfiConverterString.read(from: &buf), 
                 threadId: FfiConverterString.read(from: &buf), 
                 mailboxId: FfiConverterString.read(from: &buf), 
+                mailboxIds: FfiConverterSequenceString.read(from: &buf), 
                 fromName: FfiConverterString.read(from: &buf), 
                 fromEmail: FfiConverterString.read(from: &buf), 
                 toDisplay: FfiConverterString.read(from: &buf), 
@@ -3215,6 +3228,7 @@ public struct FfiConverterTypeMessageSummary: FfiConverterRustBuffer {
         FfiConverterString.write(value.id, into: &buf)
         FfiConverterString.write(value.threadId, into: &buf)
         FfiConverterString.write(value.mailboxId, into: &buf)
+        FfiConverterSequenceString.write(value.mailboxIds, into: &buf)
         FfiConverterString.write(value.fromName, into: &buf)
         FfiConverterString.write(value.fromEmail, into: &buf)
         FfiConverterString.write(value.toDisplay, into: &buf)

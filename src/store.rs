@@ -10,7 +10,7 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use crate::error::Result;
 use crate::types::{Account, Attachment, EmailAddress, Folder, Identity, Mailbox, MessageDetail, MessageSummary};
 
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE accounts (
@@ -153,6 +153,24 @@ CREATE TRIGGER bodies_fts_body_delete AFTER DELETE ON bodies BEGIN
 END;
 "#;
 
+// JMAP emails can belong to multiple mailboxes at once (e.g. Inbox/Archive plus one or more
+// custom folder labels). `message_mailboxes` records every membership while `messages.mailbox_id`
+// keeps the primary mailbox (preferring a system role mailbox).
+const SCHEMA_V9: &str = r#"
+CREATE TABLE message_mailboxes (
+	account_id TEXT NOT NULL,
+	message_id TEXT NOT NULL,
+	mailbox_id TEXT NOT NULL,
+	PRIMARY KEY (account_id, message_id, mailbox_id),
+	FOREIGN KEY (account_id, message_id) REFERENCES messages (account_id, id) ON DELETE CASCADE
+);
+CREATE INDEX message_mailboxes_by_mailbox ON message_mailboxes (account_id, mailbox_id, message_id);
+INSERT OR IGNORE INTO message_mailboxes (account_id, message_id, mailbox_id)
+SELECT account_id, id, mailbox_id FROM messages;
+-- Force one full window resync for JMAP accounts so custom folder memberships populate immediately.
+UPDATE accounts SET email_state = NULL WHERE protocol = 'jmap';
+"#;
+
 /// Bodies are indexed up to this many characters each.
 const INDEXED_BODY_CHARS: usize = 100_000;
 
@@ -210,6 +228,7 @@ pub struct StoredMessage {
 	pub id: String,
 	pub thread_id: String,
 	pub mailbox_id: String,
+	pub mailbox_ids: Vec<String>,
 	pub from_name: String,
 	pub from_email: String,
 	pub to_display: String,
@@ -263,10 +282,12 @@ fn configure(conn: &Connection) -> Result<()> {
 }
 
 fn summary_from_row(row: &Row) -> rusqlite::Result<MessageSummary> {
+	let mailbox_id: String = row.get(2)?;
 	Ok(MessageSummary {
 		id: row.get(0)?,
 		thread_id: row.get(1)?,
-		mailbox_id: row.get(2)?,
+		mailbox_ids: vec![mailbox_id.clone()],
+		mailbox_id,
 		from_name: row.get(3)?,
 		from_email: row.get(4)?,
 		subject: row.get(5)?,
@@ -279,14 +300,68 @@ fn summary_from_row(row: &Row) -> rusqlite::Result<MessageSummary> {
 	})
 }
 
+fn normalized_mailbox_ids(primary: &str, ids: &[String]) -> Vec<String> {
+	let mut out = Vec::with_capacity(ids.len().max(1));
+	for id in ids {
+		if !id.is_empty() && !out.iter().any(|existing| existing == id) {
+			out.push(id.clone());
+		}
+	}
+	if !primary.is_empty() && !out.iter().any(|existing| existing == primary) {
+		out.insert(0, primary.to_string());
+	}
+	out
+}
+
+fn choose_primary_mailbox(conn: &Connection, account_id: &str, ids: &[String], fallback: &str) -> Result<String> {
+	if ids.len() <= 1 {
+		return Ok(ids.first().map(String::as_str).unwrap_or(fallback).to_string());
+	}
+	let mut stmt = conn.prepare_cached("SELECT role FROM mailboxes WHERE account_id = ?1 AND id = ?2")?;
+	for id in ids {
+		let role: Option<Option<String>> = stmt.query_row(params![account_id, id], |row| row.get(0)).optional()?;
+		if role.flatten().is_some() {
+			return Ok(id.clone());
+		}
+	}
+	if !fallback.is_empty() && ids.iter().any(|id| id == fallback) {
+		Ok(fallback.to_string())
+	} else {
+		Ok(ids[0].clone())
+	}
+}
+
+fn load_mailbox_ids(conn: &Connection, account_id: &str, message_id: &str, fallback: &str) -> Result<Vec<String>> {
+	let mut stmt = conn.prepare_cached(
+		"SELECT mailbox_id FROM message_mailboxes WHERE account_id = ?1 AND message_id = ?2 ORDER BY mailbox_id",
+	)?;
+	let rows = stmt.query_map(params![account_id, message_id], |row| row.get(0))?;
+	let ids: Vec<String> = rows.collect::<rusqlite::Result<Vec<String>>>()?;
+	if ids.is_empty() && !fallback.is_empty() {
+		Ok(vec![fallback.to_string()])
+	} else {
+		Ok(ids)
+	}
+}
+
+fn attach_mailbox_ids(conn: &Connection, account_id: &str, rows: &mut [MessageSummary]) -> Result<()> {
+	for row in rows {
+		row.mailbox_ids = load_mailbox_ids(conn, account_id, &row.id, &row.mailbox_id)?;
+	}
+	Ok(())
+}
+
 /// The WHERE clause (after `account_id = ?1`) selecting a folder, and its one parameter.
 fn folder_clause(folder: &Folder) -> (&'static str, Option<String>) {
 	match folder {
 		Folder::Role { role } => (
-			"mailbox_id IN (SELECT id FROM mailboxes WHERE account_id = ?1 AND role = ?2)",
+			"EXISTS (SELECT 1 FROM message_mailboxes mm JOIN mailboxes mb ON mb.account_id = mm.account_id AND mb.id = mm.mailbox_id WHERE mm.account_id = messages.account_id AND mm.message_id = messages.id AND mb.role = ?2)",
 			Some(role.clone()),
 		),
-		Folder::Mailbox { id } => ("mailbox_id = ?2", Some(id.clone())),
+		Folder::Mailbox { id } => (
+			"EXISTS (SELECT 1 FROM message_mailboxes mm WHERE mm.account_id = messages.account_id AND mm.message_id = messages.id AND mm.mailbox_id = ?2)",
+			Some(id.clone()),
+		),
 		Folder::Starred => ("flagged = 1", None),
 	}
 }
@@ -400,7 +475,7 @@ impl Store {
 	/// Ids of the messages held locally for a mailbox.
 	pub fn message_ids_in_mailbox(&self, account_id: &str, mailbox_id: &str) -> Result<Vec<String>> {
 		self.read(|conn| {
-			let mut stmt = conn.prepare_cached("SELECT id FROM messages WHERE account_id = ?1 AND mailbox_id = ?2")?;
+			let mut stmt = conn.prepare_cached("SELECT message_id FROM message_mailboxes WHERE account_id = ?1 AND mailbox_id = ?2")?;
 			let rows = stmt.query_map(params![account_id, mailbox_id], |row| row.get(0))?;
 			Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
 		})
@@ -415,12 +490,14 @@ impl Store {
 			)?;
 			let mut out = Vec::with_capacity(ids.len());
 			for id in ids {
-				if let Some(row) = stmt
+				if let Some(mut row) = stmt
 					.query_row(params![account_id, id], |row| {
+						let mailbox_id: String = row.get(2)?;
 						Ok(StoredMessage {
 							id: row.get(0)?,
 							thread_id: row.get(1)?,
-							mailbox_id: row.get(2)?,
+							mailbox_ids: vec![mailbox_id.clone()],
+							mailbox_id,
 							from_name: row.get(3)?,
 							from_email: row.get(4)?,
 							to_display: row.get(5)?,
@@ -435,6 +512,7 @@ impl Store {
 					})
 					.optional()?
 				{
+					row.mailbox_ids = load_mailbox_ids(conn, account_id, &row.id, &row.mailbox_id)?;
 					out.push(row);
 				}
 			}
@@ -544,7 +622,23 @@ impl Store {
 				params_from_iter(values.iter()),
 			)?;
 			tx.execute(
-				"DELETE FROM messages WHERE account_id = ?1 AND mailbox_id NOT IN (SELECT id FROM mailboxes WHERE account_id = ?1)",
+				"DELETE FROM message_mailboxes WHERE account_id = ?1 AND mailbox_id NOT IN (SELECT id FROM mailboxes WHERE account_id = ?1)",
+				params![account_id],
+			)?;
+			tx.execute(
+				"UPDATE messages SET mailbox_id = (
+					SELECT mm.mailbox_id FROM message_mailboxes mm
+					LEFT JOIN mailboxes mb ON mb.account_id = mm.account_id AND mb.id = mm.mailbox_id
+					WHERE mm.account_id = messages.account_id AND mm.message_id = messages.id
+					ORDER BY (mb.role IS NULL), mm.mailbox_id LIMIT 1
+				) WHERE account_id = ?1 AND mailbox_id NOT IN (SELECT id FROM mailboxes WHERE account_id = ?1)
+				  AND EXISTS (SELECT 1 FROM message_mailboxes mm WHERE mm.account_id = messages.account_id AND mm.message_id = messages.id)",
+				params![account_id],
+			)?;
+			tx.execute(
+				"DELETE FROM messages WHERE account_id = ?1 AND NOT EXISTS (
+					SELECT 1 FROM message_mailboxes mm WHERE mm.account_id = messages.account_id AND mm.message_id = messages.id
+				)",
 				params![account_id],
 			)?;
 			keep_pending_unread(&tx, account_id, None)?;
@@ -597,10 +691,11 @@ impl Store {
 				 ORDER BY received_at DESC, id LIMIT {limit} OFFSET {offset}"
 			);
 			let mut stmt = conn.prepare_cached(&sql)?;
-			let rows = match &param {
+			let mut rows = match &param {
 				Some(value) => stmt.query_map(params![account_id, value], summary_from_row)?.collect::<rusqlite::Result<Vec<_>>>(),
 				None => stmt.query_map(params![account_id], summary_from_row)?.collect::<rusqlite::Result<Vec<_>>>(),
 			}?;
+			attach_mailbox_ids(conn, account_id, &mut rows)?;
 			Ok(rows)
 		})
 	}
@@ -614,10 +709,11 @@ impl Store {
 				 ORDER BY received_at DESC, id LIMIT {limit}"
 			);
 			let mut stmt = conn.prepare_cached(&sql)?;
-			let rows = match &param {
+			let mut rows = match &param {
 				Some(value) => stmt.query_map(params![account_id, value], summary_from_row)?.collect::<rusqlite::Result<Vec<_>>>(),
 				None => stmt.query_map(params![account_id], summary_from_row)?.collect::<rusqlite::Result<Vec<_>>>(),
 			}?;
+			attach_mailbox_ids(conn, account_id, &mut rows)?;
 			Ok(rows)
 		})
 	}
@@ -683,15 +779,20 @@ impl Store {
 				values.push(Box::new(term.clone()));
 			}
 			values.push(Box::new(limit));
-			let rows = stmt.query_map(rusqlite::params_from_iter(values.iter().map(|v| &**v)), summary_from_row)?;
-			Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+			let mut rows = stmt.query_map(rusqlite::params_from_iter(values.iter().map(|v| &**v)), summary_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+			attach_mailbox_ids(conn, account_id, &mut rows)?;
+			Ok(rows)
 		})
 	}
 
 	pub fn summary(&self, account_id: &str, message_id: &str) -> Result<Option<MessageSummary>> {
 		self.read(|conn| {
 			let sql = format!("SELECT {SUMMARY_COLUMNS} FROM messages WHERE account_id = ?1 AND id = ?2");
-			Ok(conn.query_row(&sql, params![account_id, message_id], summary_from_row).optional()?)
+			let mut row = conn.query_row(&sql, params![account_id, message_id], summary_from_row).optional()?;
+			if let Some(summary) = row.as_mut() {
+				summary.mailbox_ids = load_mailbox_ids(conn, account_id, &summary.id, &summary.mailbox_id)?;
+			}
+			Ok(row)
 		})
 	}
 
@@ -728,6 +829,15 @@ impl Store {
 				)?;
 				let mut destroying =
 					tx.prepare_cached("SELECT 1 FROM actions WHERE account_id = ?1 AND kind = 'destroy' AND payload LIKE ?2 LIMIT 1")?;
+				let mut clear_memberships = tx.prepare_cached(
+					"DELETE FROM message_mailboxes WHERE account_id = ?1 AND message_id = ?2",
+				)?;
+				let mut insert_membership = tx.prepare_cached(
+					"INSERT OR IGNORE INTO message_mailboxes (account_id, message_id, mailbox_id) VALUES (?1, ?2, ?3)",
+				)?;
+				let mut has_membership = tx.prepare_cached(
+					"SELECT 1 FROM message_mailboxes WHERE account_id = ?1 AND message_id = ?2 LIMIT 1",
+				)?;
 				for row in rows {
 					let pattern = format!("%\"{}\"%", row.id);
 					// Deleted here but not yet on the server: don't resurrect it.
@@ -735,11 +845,13 @@ impl Store {
 						continue;
 					}
 					let has_pending = pending.exists(params![account_id, pattern])?;
+					let ids = normalized_mailbox_ids(&row.mailbox_id, &row.mailbox_ids);
+					let primary = choose_primary_mailbox(&tx, account_id, &ids, &row.mailbox_id)?;
 					upsert.execute(params![
 						account_id,
 						row.id,
 						row.thread_id,
-						row.mailbox_id,
+						primary,
 						row.from_name,
 						row.from_email,
 						row.subject,
@@ -752,6 +864,16 @@ impl Store {
 						has_pending,
 						row.to_display
 					])?;
+					if !has_pending {
+						clear_memberships.execute(params![account_id, row.id])?;
+						for mailbox_id in &ids {
+							insert_membership.execute(params![account_id, row.id, mailbox_id])?;
+						}
+					} else if !has_membership.exists(params![account_id, row.id])? {
+						for mailbox_id in &ids {
+							insert_membership.execute(params![account_id, row.id, mailbox_id])?;
+						}
+					}
 				}
 			}
 			tx.commit()?;
@@ -759,9 +881,10 @@ impl Store {
 		})
 	}
 
-	/// Window diff: drops local rows of `mailbox_id` that the server no longer
-	/// lists. `since` bounds the window (rows older than it are outside what the
-	/// server returned, so they are kept); `None` means the server listed all.
+	/// Window diff: drops local memberships in `mailbox_id` that the server no longer
+	/// lists, and removes messages that no longer belong to any mailbox. `since` bounds
+	/// the window (rows older than it are outside what the server returned, so they are
+	/// kept); `None` means the server listed all.
 	pub fn prune_mailbox(&self, account_id: &str, mailbox_id: &str, keep: &[String], since: Option<i64>) -> Result<usize> {
 		self.write(|conn| {
 			let tx = conn.transaction()?;
@@ -774,10 +897,30 @@ impl Store {
 				}
 			}
 			let removed = tx.execute(
-				"DELETE FROM messages WHERE account_id = ?1 AND mailbox_id = ?2 AND received_at >= ?3
-				 AND id NOT IN (SELECT id FROM keep_ids)",
+				"DELETE FROM message_mailboxes WHERE account_id = ?1 AND mailbox_id = ?2
+				 AND message_id IN (SELECT id FROM messages WHERE account_id = ?1 AND received_at >= ?3)
+				 AND message_id NOT IN (SELECT id FROM keep_ids)",
 				params![account_id, mailbox_id, since.unwrap_or(i64::MIN)],
 			)?;
+			if removed > 0 {
+				tx.execute(
+					"UPDATE messages SET mailbox_id = (
+						SELECT mm.mailbox_id FROM message_mailboxes mm
+						LEFT JOIN mailboxes mb ON mb.account_id = mm.account_id AND mb.id = mm.mailbox_id
+						WHERE mm.account_id = messages.account_id AND mm.message_id = messages.id
+						ORDER BY (mb.role IS NULL), mm.mailbox_id LIMIT 1
+					) WHERE account_id = ?1 AND mailbox_id = ?2
+					  AND NOT EXISTS (SELECT 1 FROM message_mailboxes mm WHERE mm.account_id = messages.account_id AND mm.message_id = messages.id AND mm.mailbox_id = ?2)
+					  AND EXISTS (SELECT 1 FROM message_mailboxes mm WHERE mm.account_id = messages.account_id AND mm.message_id = messages.id)",
+					params![account_id, mailbox_id],
+				)?;
+				tx.execute(
+					"DELETE FROM messages WHERE account_id = ?1 AND NOT EXISTS (
+						SELECT 1 FROM message_mailboxes mm WHERE mm.account_id = messages.account_id AND mm.message_id = messages.id
+					)",
+					params![account_id],
+				)?;
+			}
 			tx.execute("DELETE FROM keep_ids", [])?;
 			tx.commit()?;
 			Ok(removed)
@@ -813,10 +956,13 @@ impl Store {
 				)?;
 				for id in ids {
 					let mailbox: Option<String> = select.query_row(params![account_id, id, value], |row| row.get(0)).optional()?;
-					let Some(mailbox) = mailbox else { continue };
+					let Some(primary) = mailbox else { continue };
 					update.execute(params![account_id, id, value])?;
 					if column == "seen" {
-						adjust.execute(params![account_id, mailbox, if value { -1 } else { 1 }])?;
+						let mailboxes = load_mailbox_ids(&tx, account_id, id, &primary)?;
+						for mailbox in mailboxes {
+							adjust.execute(params![account_id, mailbox, if value { -1 } else { 1 }])?;
+						}
 					}
 					changed.push(id.clone());
 				}
@@ -982,7 +1128,11 @@ impl Store {
 			let mut stmt = conn.prepare_cached(
 				"SELECT m.id FROM messages m
 				 WHERE m.account_id = ?1 AND m.size < 3000000
-				 	AND m.mailbox_id IN (SELECT id FROM mailboxes WHERE account_id = ?1 AND role = 'inbox')
+				 	AND EXISTS (
+				 		SELECT 1 FROM message_mailboxes mm
+				 		JOIN mailboxes mb ON mb.account_id = mm.account_id AND mb.id = mm.mailbox_id
+				 		WHERE mm.account_id = m.account_id AND mm.message_id = m.id AND mb.role = 'inbox'
+				 	)
 				 	AND NOT EXISTS (SELECT 1 FROM bodies b WHERE b.account_id = m.account_id AND b.id = m.id)
 				 ORDER BY m.received_at DESC LIMIT ?2",
 			)?;
@@ -1191,6 +1341,12 @@ impl Store {
 			{
 				let mut select = tx.prepare_cached("SELECT mailbox_id, seen FROM messages WHERE account_id = ?1 AND id = ?2")?;
 				let mut update = tx.prepare_cached("UPDATE messages SET mailbox_id = ?3 WHERE account_id = ?1 AND id = ?2")?;
+				let mut clear_memberships = tx.prepare_cached(
+					"DELETE FROM message_mailboxes WHERE account_id = ?1 AND message_id = ?2",
+				)?;
+				let mut insert_membership = tx.prepare_cached(
+					"INSERT OR IGNORE INTO message_mailboxes (account_id, message_id, mailbox_id) VALUES (?1, ?2, ?3)",
+				)?;
 				let mut adjust = tx.prepare_cached(
 					"UPDATE mailboxes SET unread_emails = max(0, unread_emails + ?3), total_emails = max(0, total_emails + ?4)
 					 WHERE account_id = ?1 AND id = ?2",
@@ -1198,13 +1354,18 @@ impl Store {
 				for (id, target) in moves {
 					let current: Option<(String, bool)> =
 						select.query_row(params![account_id, id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
-					let Some((from, seen)) = current else { continue };
-					if &from == target {
+					let Some((primary, seen)) = current else { continue };
+					let from_mailboxes = load_mailbox_ids(&tx, account_id, id, &primary)?;
+					if from_mailboxes.len() == 1 && from_mailboxes[0] == *target {
 						continue;
 					}
 					update.execute(params![account_id, id, target])?;
+					clear_memberships.execute(params![account_id, id])?;
+					insert_membership.execute(params![account_id, id, target])?;
 					let unread = if seen { 0 } else { 1 };
-					adjust.execute(params![account_id, from, -unread, -1])?;
+					for from in from_mailboxes {
+						adjust.execute(params![account_id, from, -unread, -1])?;
+					}
 					adjust.execute(params![account_id, target, unread, 1])?;
 					changed += 1;
 				}
@@ -1235,10 +1396,13 @@ impl Store {
 				for id in ids {
 					let current: Option<(String, bool)> =
 						select.query_row(params![account_id, id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
-					let Some((mailbox, seen)) = current else { continue };
+					let Some((primary, seen)) = current else { continue };
+					let mailboxes = load_mailbox_ids(&tx, account_id, id, &primary)?;
 					tx.execute("DELETE FROM bodies WHERE account_id = ?1 AND id = ?2", params![account_id, id])?;
 					delete.execute(params![account_id, id])?;
-					adjust.execute(params![account_id, mailbox, if seen { 0 } else { 1 }])?;
+					for mailbox in mailboxes {
+						adjust.execute(params![account_id, mailbox, if seen { 0 } else { 1 }])?;
+					}
 					changed += 1;
 				}
 			}
@@ -1277,12 +1441,16 @@ fn keep_pending_unread(conn: &Connection, account_id: &str, only: Option<&str>) 
 				})
 				.optional()?;
 			// Only a message that still shows the pending mark: a later action may have changed it.
-			let Some((mailbox, seen)) = row.filter(|(mailbox, seen)| *seen == value && only.is_none_or(|only| only == mailbox)) else { continue };
-			let _ = seen;
-			conn.execute(
-				"UPDATE mailboxes SET unread_emails = max(0, unread_emails + ?3) WHERE account_id = ?1 AND id = ?2",
-				params![account_id, mailbox, if value { -1 } else { 1 }],
-			)?;
+			let Some((primary, _seen)) = row.filter(|(_, seen)| *seen == value) else { continue };
+			for mailbox in load_mailbox_ids(conn, account_id, id, &primary)? {
+				if only.is_some_and(|only| only != mailbox) {
+					continue;
+				}
+				conn.execute(
+					"UPDATE mailboxes SET unread_emails = max(0, unread_emails + ?3) WHERE account_id = ?1 AND id = ?2",
+					params![account_id, mailbox, if value { -1 } else { 1 }],
+				)?;
+			}
 		}
 	}
 	Ok(())
@@ -1312,8 +1480,11 @@ fn migrate(conn: &Connection) -> Result<()> {
 		conn.execute_batch(&format!("BEGIN; {SCHEMA_V7} PRAGMA user_version = 7; COMMIT;"))?;
 	}
 	if version < 8 {
-		conn.execute_batch(&format!("BEGIN; {SCHEMA_V8} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
+		conn.execute_batch(&format!("BEGIN; {SCHEMA_V8} PRAGMA user_version = 8; COMMIT;"))?;
 		index_existing_bodies(conn)?;
+	}
+	if version < 9 {
+		conn.execute_batch(&format!("BEGIN; {SCHEMA_V9} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
 	}
 	Ok(())
 }
@@ -1350,6 +1521,7 @@ mod tests {
 			id: id.into(),
 			thread_id: id.into(),
 			mailbox_id: mailbox.into(),
+			mailbox_ids: vec![mailbox.into()],
 			from_name: "Ann Example".into(),
 			from_email: "ann@example.com".into(),
 			to_display: String::new(),
@@ -1500,5 +1672,67 @@ mod tests {
 		}
 		store.upsert_messages("a", &[message("m1", "mb~inbox", 1)]).unwrap();
 		assert_eq!(store.summary("a", "m1").unwrap().unwrap().mailbox_id, "mb~inbox");
+	}
+
+	#[test]
+	fn multi_mailbox_messages_stay_visible_in_all_folders_and_prune_per_mailbox() {
+		let (_dir, store) = store();
+		let mailbox = |id: &str, role: Option<&str>| Mailbox {
+			id: id.into(),
+			account_id: "a".into(),
+			name: id.into(),
+			parent_id: Some("mb".into()),
+			role: role.map(str::to_string),
+			sort_order: 0,
+			total_emails: 0,
+			unread_emails: 2,
+		};
+		store
+			.replace_mailboxes(
+				"a",
+				&[
+					mailbox("mb~inbox", Some("inbox")),
+					mailbox("mb~archive", Some("archive")),
+					mailbox("mb~f~work", None),
+					mailbox("mb~f~receipts", None),
+				],
+			)
+			.unwrap();
+
+		// Message in both Archive and two custom folders; synced from the custom folder first.
+		let mut multi = message("m1", "mb~f~work", 100);
+		multi.mailbox_ids = vec!["mb~archive".into(), "mb~f~work".into(), "mb~f~receipts".into()];
+		store.upsert_messages("a", &[multi.clone()]).unwrap();
+
+		// Primary mailbox_id prefers the system role mailbox, while mailbox_ids keeps all memberships.
+		let summary = store.summary("a", "m1").unwrap().unwrap();
+		assert_eq!(summary.mailbox_id, "mb~archive");
+		assert_eq!(summary.mailbox_ids, vec!["mb~archive", "mb~f~receipts", "mb~f~work"]);
+
+		// Querying Archive and both custom folders all find m1.
+		assert_eq!(store.messages("a", &Folder::Role { role: "archive".into() }, 0, 10).unwrap().len(), 1);
+		assert_eq!(store.messages("a", &Folder::Mailbox { id: "mb~f~work".into() }, 0, 10).unwrap().len(), 1);
+		assert_eq!(store.messages("a", &Folder::Mailbox { id: "mb~f~receipts".into() }, 0, 10).unwrap().len(), 1);
+		assert_eq!(store.unread_messages("a", &Folder::Mailbox { id: "mb~f~work".into() }, 10).unwrap().len(), 1);
+
+		// Marking read decrements unread_emails on Archive and both custom folders.
+		let payload = serde_json::to_string(&crate::actions::KeywordAction { ids: vec!["m1".into()], keyword: "$seen".into(), value: true }).unwrap();
+		store.apply_keyword("a", &["m1".into()], "$seen", true, "c1", &payload).unwrap();
+		assert_eq!(store.server_unread("a", &Folder::Mailbox { id: "mb~archive".into() }).unwrap(), 1);
+		assert_eq!(store.server_unread("a", &Folder::Mailbox { id: "mb~f~work".into() }).unwrap(), 1);
+		assert_eq!(store.server_unread("a", &Folder::Mailbox { id: "mb~f~receipts".into() }).unwrap(), 1);
+
+		// Pruning mb~f~work removes only that folder membership; m1 remains in Archive and Receipts.
+		store.prune_mailbox("a", "mb~f~work", &[], None).unwrap();
+		assert!(store.messages("a", &Folder::Mailbox { id: "mb~f~work".into() }, 0, 10).unwrap().is_empty());
+		assert_eq!(store.messages("a", &Folder::Role { role: "archive".into() }, 0, 10).unwrap().len(), 1);
+		assert_eq!(store.messages("a", &Folder::Mailbox { id: "mb~f~receipts".into() }, 0, 10).unwrap().len(), 1);
+		assert_eq!(store.summary("a", "m1").unwrap().unwrap().mailbox_ids, vec!["mb~archive", "mb~f~receipts"]);
+
+		// Removing remaining memberships deletes the message itself.
+		store.prune_mailbox("a", "mb~archive", &[], None).unwrap();
+		assert_eq!(store.summary("a", "m1").unwrap().unwrap().mailbox_id, "mb~f~receipts");
+		store.prune_mailbox("a", "mb~f~receipts", &[], None).unwrap();
+		assert!(store.summary("a", "m1").unwrap().is_none());
 	}
 }

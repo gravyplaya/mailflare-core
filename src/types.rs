@@ -36,6 +36,8 @@ pub struct MessageSummary {
 	pub id: String,
 	pub thread_id: String,
 	pub mailbox_id: String,
+	/// Every mailbox (system folder and custom folders/labels) the message belongs to.
+	pub mailbox_ids: Vec<String>,
 	pub from_name: String,
 	pub from_email: String,
 	/// Recipients for display ("Maya Chen, bob"), shown in Sent and Drafts.
